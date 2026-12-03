@@ -12,6 +12,10 @@ sentence under it is the summary shown on the
 
 ## Unreleased
 
+### Fixed
+
+- `vapi task fund` can request a new USDC authorization after vAPI or the chain proves the earlier signed authorization expired unused. The expired reservation is released so the replacement counts once against spend caps.
+
 ## 0.17.4 - 2026-12-02
 
 Pools with claims work in the CLI: `vapi task claim`, `show`, `cancel … pool` and `board` read them again.

@@ -7,6 +7,7 @@ import {
 import { assertWithinTaskV2Limit } from "./v2-limits.js";
 import {
   acceptedV2WorkerBond,
+  isV2FundingAuthorizationExpiredUnused,
   isV2ResolverAction,
   v2Read,
   verifyV2Target,
@@ -30,6 +31,7 @@ import { z } from "zod";
 import type { SpendCaps } from "../config.js";
 import {
   escrowFundingDayRemainingAtomic,
+  releaseTaskFundingReservation,
   reserveSpend,
   SpendCapError,
   taskReservedAtomic,
@@ -41,6 +43,7 @@ import { TasksClientError } from "./client.js";
 import { TaskOperationError, type TaskOperationContext } from "./operation-support.js";
 import { formatBaseUnitsUsd, taskMoney, taskPolicyAtomic, type TaskMoney } from "./money.js";
 import {
+  taskV2AbandonSchema,
   taskV2ActionSchema,
   taskV2ConsentSchema,
   taskV2OperationResponseSchema,
@@ -110,6 +113,56 @@ const balanceAbi = parseAbi(["function balanceOf(address account) view returns (
 const PAID_NOW_ACTIONS: readonly string[] = ["fund", "raise-dispute", "counter-evidence"];
 /** Steps that reserve their spend in the ledger right before their first signature. */
 const RESERVING_ACTIONS: readonly string[] = [...PAID_NOW_ACTIONS, "approve-bond"];
+
+const expiredFundingPending = (code = "operation_pending") =>
+  new TaskOperationError(
+    code,
+    "Could not confirm the earlier funding authorization expired unused. Nothing new was signed. Try again later.",
+  );
+
+/** Returns the recovered operation, or clears the way for fresh funding after proof of expiry. */
+async function recoverExpiredFundingAuthorization(
+  options: TasksChainOptions,
+  orderId: string,
+  intent: z.infer<typeof taskV2IntentSchema>,
+  operationId: string | undefined,
+): Promise<TaskV2OperationResponse | undefined> {
+  if (!isAddressEqual(intent.signer, options.account.address)) throw expiredFundingPending();
+  try {
+    if (operationId === undefined) {
+      if (await isV2FundingAuthorizationExpiredUnused(options, intent)) return;
+    } else {
+      const {
+        orderId: responseOrderId,
+        operation,
+        outcome,
+      } = taskV2AbandonSchema.parse(
+        await options.client.operationV2!(
+          operationId,
+          "abandon",
+          { step: "v2-fund", proof: "expired-authorization" },
+          { idempotencyKey: randomUUID() },
+        ),
+      );
+      if (responseOrderId === orderId) {
+        if (outcome === "abandoned") return;
+        if (
+          outcome === "recovered" &&
+          operation?.id === operationId &&
+          operation.step === "v2-fund" &&
+          isAddressEqual(operation.expectedActor, options.account.address) &&
+          operation.state !== "abandoned"
+        )
+          return { orderId, operation };
+      }
+    }
+  } catch (error) {
+    throw expiredFundingPending(
+      error instanceof TasksClientError ? (error.serverCode ?? error.code) : undefined,
+    );
+  }
+  throw expiredFundingPending();
+}
 
 /** The API chooses V2, never a local calldata builder. Old adapters keep the V1 path. */
 export async function taskUsesV2(context: Pick<TaskOperationContext, "client">, id: string) {
@@ -232,7 +285,7 @@ export function createTaskV2Executor(options: TasksChainOptions) {
           );
         // A typed signature is recorded in the journal the moment it is made.
         const signedBefore = journal.signed === true;
-        const started =
+        let started =
           savedTransaction ||
           (RESERVING_ACTIONS.includes(action.action) &&
             (signedBefore ||
@@ -255,26 +308,49 @@ export function createTaskV2Executor(options: TasksChainOptions) {
           )?.status === "success"
             ? savedFinal
             : undefined;
-        // A funding authorization nobody signed is only an offer with an end time. Once that
-        // time has passed it can never be signed, so this run asks for a new one under a new
-        // key. An intent that was signed, reserved or followed by a signed transaction stays.
+        // The local clock can tell us when to check a signed intent. Only proof from vAPI or
+        // the chain makes it safe to replace one. A saved transaction keeps its recovery path.
+        let recoveredIntent: z.infer<typeof taskV2IntentSchema> | undefined;
         if (
-          current &&
-          !started &&
           action.action === "fund" &&
+          !savedTransaction &&
+          (!started || signedBefore) &&
+          current &&
           "kind" in current &&
           current.kind === "eip712"
         ) {
+          const intent = taskV2IntentSchema.parse(current);
           const end = z
-            .object({ validBefore: uint })
-            .safeParse(taskV2IntentSchema.parse(current).typedData.message);
+            .object({
+              validBefore: signedBefore ? z.union([uint, z.number().int().nonnegative()]) : uint,
+            })
+            .safeParse(intent.typedData.message);
           if (end.success && BigInt(end.data.validBefore) * 1000n <= BigInt(now().getTime())) {
-            await pending.completePreparation(input.id, verb);
-            journal = { idempotencyKey: randomUUID(), inputs: action };
-            await pending.putPreparation(input.id, verb, journal);
-            current = undefined;
+            const recovered = signedBefore
+              ? await recoverExpiredFundingAuthorization(options, input.id, intent, savedOperation)
+              : undefined;
+            if (recovered) {
+              recoveredIntent = intent;
+              current = recovered;
+            } else {
+              // Release before clearing the journal so a retry still knows the reservation ID.
+              if (signedBefore)
+                await releaseTaskFundingReservation({
+                  ledgerPath: input.ledgerPath,
+                  wallet: input.wallet,
+                  taskKey: input.id,
+                  reservationId: journal.idempotencyKey,
+                  now: now(),
+                });
+              await pending.completePreparation(input.id, verb);
+              journal = { idempotencyKey: randomUUID(), inputs: action };
+              await pending.putPreparation(input.id, verb, journal);
+              current = undefined;
+              started = false;
+            }
           }
         }
+        const alreadyExecuted = mined !== undefined || recoveredIntent !== undefined;
         // The readiness document is an availability statement and names the hosted chain; it
         // is never a trust anchor (see availability.ts). Read it before anything is prepared,
         // signed, sent or counted against a cap, and gate only new work on it.
@@ -306,18 +382,18 @@ export function createTaskV2Executor(options: TasksChainOptions) {
         // accepted for the task, or the hosted chain ID; the local pin for it decides trust.
         const resumed = taskV2OperationResponseSchema.safeParse(current);
         let resumedChainId: number | undefined;
-        if (resumed.success && !resumed.data.operation.plan) {
+        if (!recoveredIntent && resumed.success && !resumed.data.operation.plan) {
           resumedChainId = (await pending.v2Target?.(input.id))?.chainId ?? readiness?.chainId;
           if (resumedChainId === undefined)
             fail("The hosted operation carries no plan and its chain cannot be read.");
         }
         const target = await verifyV2Target(
           options,
-          resumedChainId === undefined ? current : { chainId: resumedChainId },
+          recoveredIntent ?? (resumedChainId === undefined ? current : { chainId: resumedChainId }),
           view,
           action,
           undefined,
-          mined !== undefined,
+          alreadyExecuted,
         );
         if (mined && mined.chainId !== target.chainId)
           fail("The saved transaction is for another chain than the verified task.");
@@ -545,11 +621,14 @@ export function createTaskV2Executor(options: TasksChainOptions) {
                 excludeReservationId: reservationKey,
               })
             : 0n;
-        if (!mined && pays + alreadyReserved > taskPolicyAtomic(input.policy.maxPerTaskUsd))
+        if (
+          !alreadyExecuted &&
+          pays + alreadyReserved > taskPolicyAtomic(input.policy.maxPerTaskUsd)
+        )
           return { ok: false as const, reason: "policy.perTask", money, ...progress };
-        if (!mined && pays > remaining)
+        if (!alreadyExecuted && pays > remaining)
           return { ok: false as const, reason: "policy.perDay", money, ...progress };
-        if (!mined && pays > taskPolicyAtomic(input.policy.approveAboveUsd)) {
+        if (!alreadyExecuted && pays > taskPolicyAtomic(input.policy.approveAboveUsd)) {
           if (input.approval && "ask" in input.approval) {
             if (
               !(await input.approval.ask({
@@ -727,6 +806,7 @@ export function createTaskV2Executor(options: TasksChainOptions) {
               if (result.operation.state === "prepared") await sleep(1000);
               continue;
             }
+            if (recoveredIntent) throw expiredFundingPending();
             // Only a plan the API has just re-validated is signed.
             const plan = recovered.parsed.operation.plan;
             if (!plan) return fail("The hosted operation is prepared but carries no plan to sign.");

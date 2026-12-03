@@ -93,6 +93,12 @@ export type TasksRequestOptions = { signal?: AbortSignal };
 /** Retain the same key when retrying the same mutation. The client never retries automatically. */
 export type TasksMutationOptions = TasksRequestOptions & { idempotencyKey: string };
 
+type TaskV2OperationBody = {
+  step: string;
+  transactionHash?: string;
+  proof?: "expired-authorization";
+};
+
 const tasksClientErrorBrand = Symbol.for("@vapi-network/core/TasksClientError");
 
 export class TasksClientError extends Error {
@@ -381,7 +387,7 @@ export function createTasksClient(options: TasksClientOptions): TasksClientV2 {
     operationV2(
       id: string,
       mode: "transaction" | "reconcile" | "recover" | "abandon",
-      body: { step: string; transactionHash?: string },
+      body: TaskV2OperationBody,
       call: TasksMutationOptions,
     ) {
       input(taskV2StepSchema, body.step);
@@ -912,7 +918,7 @@ export type TasksClient = {
   operationV2?(
     id: string,
     mode: "transaction" | "reconcile" | "recover" | "abandon",
-    body: { step: string; transactionHash?: string },
+    body: TaskV2OperationBody,
     call: TasksMutationOptions,
   ): Promise<
     | z.infer<typeof taskV2OperationResponseSchema>

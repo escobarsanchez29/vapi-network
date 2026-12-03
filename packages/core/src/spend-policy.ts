@@ -468,6 +468,35 @@ export async function releaseSpend(
   });
 }
 
+/** Releases the exact reservation after its funding authorization is proven unusable. */
+export async function releaseTaskFundingReservation(input: {
+  ledgerPath: string;
+  wallet: WalletName;
+  taskKey: string;
+  reservationId: string;
+  now: Date;
+}): Promise<void> {
+  await withLedgerLock(input.ledgerPath, async () => {
+    const rows = await readStoredSpendLedgerRows(input.ledgerPath, input.now, true);
+    let released = false;
+    for (const row of rows) {
+      if (row.wallet !== input.wallet) continue;
+      const reservation = row.reservations?.find(
+        (entry) =>
+          entry.id === input.reservationId &&
+          entry.taskKey === input.taskKey &&
+          entry.kind === "escrow-funding",
+      );
+      if (!reservation) continue;
+      const remaining = BigInt(row.spentAtomic) - BigInt(reservation.amountAtomic);
+      row.spentAtomic = (remaining > 0n ? remaining : 0n).toString();
+      row.reservations = row.reservations!.filter((entry) => entry !== reservation);
+      released = true;
+    }
+    if (released) await writeLedgerAtomically(input.ledgerPath, rows);
+  });
+}
+
 function parseAtomicCap(value: string, label: string): bigint {
   if (!/^\d+$/.test(value)) {
     throw new Error(`Invalid ${label} spend cap ${JSON.stringify(value)}.`);

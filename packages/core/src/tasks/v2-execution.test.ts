@@ -242,7 +242,9 @@ async function fixture(step: TaskV2OperationResponse["operation"]["step"] = "v2-
       keccak256(serializedTransaction),
     ),
     waitForTransactionReceipt: vi.fn(async () => ({ status: "success" })),
-    getBlock: vi.fn(async () => ({ timestamp: NOW_SECONDS })),
+    getBlock: vi.fn(async (): Promise<{ timestamp: bigint; number?: bigint }> => ({
+      timestamp: NOW_SECONDS,
+    })),
     readContract: vi.fn(async (call: Read): Promise<unknown> => {
       const pool = view.workOrder.terms.shape === "pool";
       switch (call.functionName) {
@@ -551,6 +553,21 @@ describe("recorded T11 operation boundaries", () => {
     expect(
       await client.operationV2(V2_WRITE_OPERATION, "recover", { step: "v2-approve" }, call),
     ).toMatchObject({ scanComplete: false, operation: { state: "prepared", plan: null } });
+  });
+  it("sends the expired authorization proof to the hosted abandon route", async () => {
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({ orderId: V2_WRITE_ORDER, operation: null, outcome: "abandoned" }),
+    );
+    const client = createTasksClient({ baseUrl: "https://tasks.example", fetch });
+    const body = { step: "v2-fund", proof: "expired-authorization" } as const;
+    await expect(
+      client.operationV2(V2_WRITE_OPERATION, "abandon", body, {
+        idempotencyKey: V2_WRITE_OPERATION,
+      }),
+    ).resolves.toMatchObject({ outcome: "abandoned" });
+    const request = new Request(...fetch.mock.calls[0]!);
+    expect(new URL(request.url).pathname).toBe(`/v1/work-operations/${V2_WRITE_OPERATION}/abandon`);
+    expect(await request.json()).toEqual(body);
   });
   it.each([
     "chain_preflight_unavailable",
@@ -2440,6 +2457,14 @@ function authorizedFunding(
   usdc?: `0x${string}`,
 ) {
   const intent = fundingIntent(chainId, usdc);
+  serveAuthorizedFunding(f, intent);
+  return intent;
+}
+
+function serveAuthorizedFunding(
+  f: Awaited<ReturnType<typeof fixture>>,
+  intent: ReturnType<typeof fundingIntent>,
+) {
   f.client.prepareV2.mockResolvedValue(intent);
   f.client.confirmV2Signature.mockImplementation(
     async (_id: string, _op: string, signature: `0x${string}`) => {
@@ -2457,7 +2482,6 @@ function authorizedFunding(
       return f.prepared;
     },
   );
-  return intent;
 }
 
 describe("a new clone funded by one authorization (hosted ERC-3009 funding)", () => {
@@ -3112,11 +3136,257 @@ describe("a rerun of an operation that already signed something", () => {
     Object.assign(f.rpc, { getTransactionReceipt: vi.fn(async () => ({ status: "success" })) });
   /** Two hours on: the chain clock and the local clock are past the authorization window. */
   const twoHoursLater = (f: Fixture) => {
-    f.rpc.getBlock.mockResolvedValue({ timestamp: NOW_SECONDS + 7200n });
+    f.rpc.getBlock.mockResolvedValue({ timestamp: NOW_SECONDS + 7200n, number: 123n });
     return createTaskV2Executor({ ...f.options, now: () => new Date("2026-10-26T14:00:00Z") });
   };
   const journalKey = async (f: Fixture) =>
     (await f.pending.preparation(V2_WRITE_ORDER, FUND_VERB))?.idempotencyKey;
+  const renewedIntent = (
+    first: ReturnType<typeof fundingIntent>,
+    timestamp = NOW_SECONDS + 7200n,
+  ) => ({
+    ...first,
+    operationId: `${first.operationId}_renewed`,
+    typedData: {
+      ...first.typedData,
+      message: {
+        ...first.typedData.message,
+        validAfter: (timestamp - 1n).toString(),
+        validBefore: (timestamp + 300n).toString(),
+        nonce: `0x${"34".repeat(32)}`,
+      },
+    },
+  });
+
+  async function signedFunding(hosted: boolean, numericExpiry = false) {
+    const f = onBase(await fixture("v2-fund"), READINESS_V2_ONLY);
+    f.input.policy = { maxPerTaskUsd: 100, approveAboveUsd: 100 };
+    f.input.caps = { perCallAtomic: "1", perDayAtomic: "100000000" };
+    const first = authorizedFunding(f, 8453, BASE_USDC);
+    if (numericExpiry)
+      Object.assign(first.typedData.message, {
+        validBefore: Number(first.typedData.message.validBefore),
+      });
+    f.client.confirmV2Signature.mockRejectedValueOnce(new Error("socket hang up"));
+    await expect(f.execute(fund(f))).rejects.toMatchObject({ code: "chain_error" });
+    if (hosted) {
+      // The hosted operation ID was already journaled before the funding step.
+      await f.pending.bindPreparationOperation(V2_WRITE_ORDER, FUND_VERB, V2_WRITE_OPERATION);
+    }
+    const journal = await f.pending.preparation(V2_WRITE_ORDER, FUND_VERB);
+    expect(journal).toMatchObject({ signed: true, preparedV2: taskV2PreparedSchema.parse(first) });
+    expect(await f.pending.get(V2_WRITE_OPERATION, "v2-fund")).toBeUndefined();
+    expect(await spent(f)).toBe("100000000");
+    f.typedSign.mockClear();
+    f.client.confirmV2Signature.mockClear();
+    f.rpc.readContract.mockClear();
+    return { f, first, journal };
+  }
+
+  it("renews signed funding after hosted abandonment, with a new key and one reservation", async () => {
+    const { f, first, journal } = await signedFunding(true);
+    const next = renewedIntent(first);
+    serveAuthorizedFunding(f, next);
+    f.client.operationV2.mockResolvedValueOnce({
+      orderId: V2_WRITE_ORDER,
+      operation: null,
+      outcome: "abandoned",
+    });
+
+    await expect(
+      executeTaskV2(
+        {
+          client: f.options.client,
+          chain: { ...missingTasksChain, executeV2: twoHoursLater(f) },
+          pending: f.pending,
+          baseUrl: "https://api.example",
+          randomUUID: () => V2_WRITE_OPERATION,
+          signInHint: "test",
+        },
+        fund(f),
+      ),
+    ).resolves.toMatchObject({
+      ok: true,
+      operation: { state: "confirmed", step: "v2-fund" },
+    });
+    expect(f.client.operationV2).toHaveBeenNthCalledWith(
+      1,
+      V2_WRITE_OPERATION,
+      "abandon",
+      { step: "v2-fund", proof: "expired-authorization" },
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+    );
+    expect(f.client.prepareV2).toHaveBeenCalledTimes(2);
+    expect(f.client.prepareV2).toHaveBeenLastCalledWith(
+      V2_WRITE_ORDER,
+      { action: "fund" },
+      expect.objectContaining({
+        idempotencyKey: expect.not.stringMatching(journal!.idempotencyKey),
+      }),
+    );
+    expect(f.typedSign).toHaveBeenCalledExactlyOnceWith(next.typedData);
+    expect(
+      f.rpc.readContract.mock.calls.some(([call]) => call.functionName === "authorizationState"),
+    ).toBe(false);
+    expect(await spent(f)).toBe("100000000");
+  });
+
+  it.each(["submitted", "prepared"] as const)(
+    "finishes recovered funding from a %s step without signing or releasing its reservation",
+    async (operationState) => {
+      const { f } = await signedFunding(true);
+      const transactionHash = `0x${"aa".repeat(32)}`;
+      // The order view can lag the operation journal.
+      f.client.getOrder.mockResolvedValueOnce({
+        ...f.view,
+        workOrder: { ...f.view.workOrder, v2State: undefined },
+      } as never);
+      f.client.operationV2
+        .mockResolvedValueOnce({
+          orderId: V2_WRITE_ORDER,
+          operation: {
+            ...f.prepared.operation,
+            state: operationState,
+            plan: null,
+            transactionHash: operationState === "submitted" ? transactionHash : null,
+          },
+          outcome: "recovered",
+        })
+        .mockResolvedValueOnce({
+          orderId: V2_WRITE_ORDER,
+          operation: { ...f.prepared.operation, state: "confirmed", transactionHash },
+        });
+      walletHolds(f, 0n);
+      await expect(
+        twoHoursLater(f)({
+          ...fund(f),
+          policy: { maxPerTaskUsd: 0, approveAboveUsd: 0 },
+        }),
+      ).resolves.toMatchObject({ ok: true, operation: { state: "confirmed", step: "v2-fund" } });
+      expect(f.client.operationV2.mock.calls.map(([, mode]) => mode)).toEqual([
+        "abandon",
+        operationState === "submitted" ? "reconcile" : "recover",
+      ]);
+      expect(f.client.prepareV2).toHaveBeenCalledTimes(1);
+      nothingLeftTheMachine(f);
+      expect(await journalKey(f)).toBeUndefined();
+      expect(await spent(f)).toBe("100000000");
+    },
+  );
+
+  it.each(["scanning", "authorization_still_live", "transaction_pending", "wrong order"] as const)(
+    "keeps signed funding when hosted abandonment returns %s",
+    async (outcome) => {
+      const { f, journal } = await signedFunding(true);
+      if (outcome === "scanning") {
+        f.client.operationV2.mockResolvedValueOnce({
+          orderId: V2_WRITE_ORDER,
+          operation: { ...f.prepared.operation, plan: null },
+          outcome,
+        });
+      } else if (outcome === "wrong order") {
+        f.client.operationV2.mockResolvedValueOnce({
+          orderId: V2_WRITE_OPERATION,
+          operation: null,
+          outcome: "abandoned",
+        });
+      } else {
+        f.client.operationV2.mockRejectedValueOnce(
+          new TasksClientError("http", outcome, 409, outcome),
+        );
+      }
+
+      await expect(twoHoursLater(f)(fund(f))).rejects.toMatchObject({
+        message: expect.stringContaining("Nothing new was signed. Try again later."),
+      });
+      expect(f.client.operationV2).toHaveBeenCalledTimes(1);
+      expect(f.client.prepareV2).toHaveBeenCalledTimes(1);
+      expect(await f.pending.preparation(V2_WRITE_ORDER, FUND_VERB)).toEqual(journal);
+      nothingLeftTheMachine(f);
+      expect(await spent(f)).toBe("100000000");
+    },
+  );
+
+  const authorizationState = (f: Fixture, used: boolean | Error) => {
+    const read = f.rpc.readContract.getMockImplementation()!;
+    f.rpc.readContract.mockImplementation(async (call) => {
+      if (call.functionName !== "authorizationState") return read(call);
+      if (used instanceof Error) throw used;
+      return used;
+    });
+  };
+
+  it("renews signed funding without a hosted operation after USDC proves it expired unused", async () => {
+    const { f, first } = await signedFunding(false);
+    const next = renewedIntent(first);
+    serveAuthorizedFunding(f, next);
+    authorizationState(f, false);
+
+    await expect(twoHoursLater(f)(fund(f))).resolves.toMatchObject({ ok: true });
+    expect(f.rpc.readContract).toHaveBeenCalledWith(
+      expect.objectContaining({
+        address: BASE_USDC,
+        functionName: "authorizationState",
+        args: [first.typedData.message.from, first.typedData.message.nonce],
+        blockNumber: 123n,
+      }),
+    );
+    expect(f.client.operationV2.mock.calls.some(([, mode]) => mode === "abandon")).toBe(false);
+    expect(f.client.prepareV2).toHaveBeenCalledTimes(2);
+    expect(f.typedSign).toHaveBeenCalledExactlyOnceWith(next.typedData);
+    expect(await spent(f)).toBe("100000000");
+  });
+
+  it("releases an unused funding reservation from its original UTC day", async () => {
+    const { f, first } = await signedFunding(false, true);
+    const tomorrow = new Date("2026-10-27T12:00:00Z");
+    const timestamp = BigInt(tomorrow.getTime() / 1000);
+    const next = renewedIntent(first, timestamp);
+    serveAuthorizedFunding(f, next);
+    authorizationState(f, false);
+    f.rpc.getBlock.mockResolvedValue({ timestamp, number: 123n });
+
+    const rerun = createTaskV2Executor({ ...f.options, now: () => tomorrow });
+    await expect(rerun(fund(f))).resolves.toMatchObject({ ok: true });
+    expect(await spent(f)).toBe("0");
+    expect((await readSpendLedger(f.input.ledgerPath, tomorrow, f.input.wallet)).spentAtomic).toBe(
+      "100000000",
+    );
+    expect(f.typedSign).toHaveBeenCalledExactlyOnceWith(next.typedData);
+  });
+
+  it.each(["used", "still live", "at expiry", "RPC error"] as const)(
+    "keeps signed funding without a hosted operation when USDC proof is %s",
+    async (outcome) => {
+      const { f, first, journal } = await signedFunding(false);
+      const rerun = twoHoursLater(f);
+      const expiry = BigInt(first.typedData.message.validBefore);
+      if (outcome === "still live" || outcome === "at expiry")
+        f.rpc.getBlock.mockResolvedValue({
+          timestamp: outcome === "at expiry" ? expiry : expiry - 1n,
+          number: 123n,
+        });
+      authorizationState(f, outcome === "RPC error" ? new Error("offline") : outcome === "used");
+
+      await expect(rerun(fund(f))).rejects.toMatchObject({
+        message: expect.stringContaining("Nothing new was signed. Try again later."),
+      });
+      expect(f.client.operationV2).not.toHaveBeenCalled();
+      expect(f.client.prepareV2).toHaveBeenCalledTimes(1);
+      expect(await f.pending.preparation(V2_WRITE_ORDER, FUND_VERB)).toEqual(journal);
+      nothingLeftTheMachine(f);
+      expect(await spent(f)).toBe("100000000");
+    },
+  );
+
+  it("reuses a signed funding authorization within its window", async () => {
+    const { f, first } = await signedFunding(true);
+    await expect(f.execute(fund(f))).resolves.toMatchObject({ ok: true });
+    expect(f.client.operationV2.mock.calls.some(([, mode]) => mode === "abandon")).toBe(false);
+    expect(f.client.prepareV2).toHaveBeenCalledTimes(1);
+    expect(f.typedSign).toHaveBeenCalledExactlyOnceWith(first.typedData);
+    expect(await spent(f)).toBe("100000000");
+  });
 
   it("does not sign a reserved funding authorization for the first time while Tasks is unavailable", async () => {
     const f = onBase(await fixture("v2-fund"), READINESS_V2_ONLY);
@@ -3217,6 +3487,7 @@ describe("a rerun of an operation that already signed something", () => {
     expect(await journalKey(f)).toBe(key);
     expect(f.client.prepareV2).toHaveBeenCalledTimes(1);
     expect(f.typedSign).toHaveBeenCalledTimes(1);
+    expect(f.client.operationV2.mock.calls.some(([, mode]) => mode === "abandon")).toBe(false);
     // The node holds it as mined: the rerun reports it and finishes.
     nodeHoldsItAsMined(f);
     expect(await rerun(fund(f))).toMatchObject({
@@ -3278,30 +3549,8 @@ describe("a rerun of an operation that already signed something", () => {
     expect(await journalKey(f)).toBe(key);
     // Two hours later the wallet is topped up. vAPI hands out a new authorization.
     walletHolds(f, 1_000_000_000n);
-    const message = {
-      ...first.typedData.message,
-      validAfter: (NOW_SECONDS + 7199n).toString(),
-      validBefore: (NOW_SECONDS + 7500n).toString(),
-      nonce: `0x${"34".repeat(32)}`,
-    };
-    const second = { ...first, typedData: { ...first.typedData, message } };
-    f.client.prepareV2.mockResolvedValue(second);
-    f.client.confirmV2Signature.mockImplementation(
-      async (_id: string, _op: string, signature: `0x${string}`) => {
-        f.prepared.operation.plan.data = encodeFunctionData({
-          abi: escrowV2Abi,
-          functionName: "fundWithAuthorization",
-          args: [
-            account.address,
-            BigInt(message.validAfter),
-            BigInt(message.validBefore),
-            message.nonce as `0x${string}`,
-            signature,
-          ],
-        });
-        return f.prepared;
-      },
-    );
+    const second = renewedIntent(first);
+    serveAuthorizedFunding(f, second);
     expect(await twoHoursLater(f)(fund(f))).toMatchObject({ ok: true });
     expect(f.client.prepareV2).toHaveBeenCalledTimes(2);
     const keys = (
@@ -3312,20 +3561,6 @@ describe("a rerun of an operation that already signed something", () => {
     expect(f.typedSign).toHaveBeenCalledTimes(1);
     expect(f.typedSign).toHaveBeenCalledWith(second.typedData);
     expect(await spent(f)).toBe("100000000");
-  });
-  it("keeps an authorization that was signed, also after its window", async () => {
-    const f = onBase(await fixture("v2-fund"), READINESS_V2_ONLY);
-    authorizedFunding(f, 8453, BASE_USDC);
-    // Signed and counted; the upload is never answered, so no transaction exists.
-    f.client.confirmV2Signature.mockRejectedValueOnce(new Error("socket hang up"));
-    await expect(f.execute(fund(f))).rejects.toMatchObject({ code: "chain_error" });
-    const key = await journalKey(f);
-    // The ledger is lost as well: the journal alone remembers the signature.
-    await rm(f.input.ledgerPath);
-    await expect(twoHoursLater(f)(fund(f))).rejects.toMatchObject({ code: "v2_plan_mismatch" });
-    expect(await journalKey(f)).toBe(key);
-    expect(f.client.prepareV2).toHaveBeenCalledTimes(1);
-    expect(f.typedSign).toHaveBeenCalledTimes(1);
   });
   it("holds the unsigned steps of a started create, approve and fund sequence", async () => {
     const f = onBase(await fixture("v2-approve-usdc"), READINESS_V2_ONLY);

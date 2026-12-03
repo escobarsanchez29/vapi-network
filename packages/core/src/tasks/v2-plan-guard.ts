@@ -14,6 +14,7 @@ import {
   zeroHash,
 } from "viem";
 import { z } from "zod";
+import { EIP3009_AUTHORIZATION_STATE_ABI } from "../authorization-state.js";
 import { canonicalJson } from "./canonical-json.js";
 import { getTrustedTasksDurations } from "./trusted-deployments.js";
 import { DEFAULT_ACCEPTANCE_WINDOW_SECONDS } from "./scope-terms.js";
@@ -84,6 +85,14 @@ const tokenAbi = parseAbi([
   "function name() view returns (string)",
   "function version() view returns (string)",
 ]);
+const fundingAuthorizationMessage = z.strictObject({
+  from: address,
+  to: address,
+  value: uint,
+  validAfter: uint,
+  validBefore: uint,
+  nonce: hash,
+});
 const authorizationTypes = {
   ReceiveWithAuthorization: [
     { name: "from", type: "address" },
@@ -763,6 +772,41 @@ export async function verifyV2Target(
   };
 }
 
+/** Check the nonce at the same latest block whose timestamp proves expiry. */
+export async function isV2FundingAuthorizationExpiredUnused(
+  options: TasksChainOptions,
+  intent: z.infer<typeof taskV2IntentSchema>,
+) {
+  const { domain, message: raw, primaryType } = intent.typedData;
+  const message = fundingAuthorizationMessage.parse(raw);
+  const pin = getTrustedTasksV2Deployment(domain.chainId, {
+    overrides: options.trustedV2Deployments,
+    env: options.env,
+    notice: options.onV2UntrustedOverride,
+  });
+  if (
+    primaryType !== "ReceiveWithAuthorization" ||
+    !same(message.from, options.account.address) ||
+    !same(domain.verifyingContract, pin.usdc) ||
+    domain.name !== pin.usdcName ||
+    domain.version !== pin.usdcVersion
+  )
+    return false;
+  const rpc = options.rpcFor(domain.chainId);
+  if ((await rpc.getChainId()) !== domain.chainId) return false;
+  const block = await rpc.getBlock({ blockTag: "latest" });
+  if (typeof block.number !== "bigint" || block.timestamp <= message.validBefore) return false;
+  return (
+    (await rpc.readContract({
+      address: domain.verifyingContract,
+      abi: EIP3009_AUTHORIZATION_STATE_ABI,
+      functionName: "authorizationState",
+      args: [message.from, message.nonce],
+      blockNumber: block.number,
+    })) === false
+  );
+}
+
 export async function verifyV2TypedData(
   target: VerifiedV2Target,
   intent: z.infer<typeof taskV2IntentSchema>,
@@ -784,16 +828,7 @@ export async function verifyV2TypedData(
         target.milestones.map((m) => m.deadline),
         block.timestamp,
       );
-    const message = z
-      .strictObject({
-        from: address,
-        to: address,
-        value: uint,
-        validAfter: uint,
-        validBefore: uint,
-        nonce: hash,
-      })
-      .parse(typed.message);
+    const message = fundingAuthorizationMessage.parse(typed.message);
     // The hosted authorization starts at 0 and expires within the hour; only its end is bounded.
     if (
       typed.primaryType !== "ReceiveWithAuthorization" ||
