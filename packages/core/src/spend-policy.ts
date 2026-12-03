@@ -468,24 +468,46 @@ export async function releaseSpend(
   });
 }
 
-/** Releases the exact reservation after its funding authorization is proven unusable. */
-export async function releaseTaskFundingReservation(input: {
+type TaskFundingReservationLookup = {
   ledgerPath: string;
   wallet: WalletName;
   taskKey: string;
   reservationId: string;
   now: Date;
-}): Promise<void> {
+};
+
+function matchesTaskFundingReservation(
+  entry: z.infer<typeof spendReservationSchema>,
+  input: TaskFundingReservationLookup,
+) {
+  return (
+    entry.id === input.reservationId &&
+    entry.kind === "escrow-funding" &&
+    (entry.taskKey === undefined || entry.taskKey === input.taskKey)
+  );
+}
+
+/** Whether this preparation has reserved funding spend on any stored day. */
+export async function hasTaskFundingReservation(input: TaskFundingReservationLookup) {
+  const rows = await readStoredSpendLedgerRows(input.ledgerPath, input.now, true);
+  return rows.some(
+    (row) =>
+      row.wallet === input.wallet &&
+      row.reservations?.some((entry) => matchesTaskFundingReservation(entry, input)),
+  );
+}
+
+/** Releases the exact reservation after its funding authorization is proven unusable. */
+export async function releaseTaskFundingReservation(
+  input: TaskFundingReservationLookup,
+): Promise<void> {
   await withLedgerLock(input.ledgerPath, async () => {
     const rows = await readStoredSpendLedgerRows(input.ledgerPath, input.now, true);
     let released = false;
     for (const row of rows) {
       if (row.wallet !== input.wallet) continue;
-      const reservation = row.reservations?.find(
-        (entry) =>
-          entry.id === input.reservationId &&
-          entry.taskKey === input.taskKey &&
-          entry.kind === "escrow-funding",
+      const reservation = row.reservations?.find((entry) =>
+        matchesTaskFundingReservation(entry, input),
       );
       if (!reservation) continue;
       const remaining = BigInt(row.spentAtomic) - BigInt(reservation.amountAtomic);

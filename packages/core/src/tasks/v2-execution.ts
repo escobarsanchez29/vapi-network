@@ -31,6 +31,7 @@ import { z } from "zod";
 import type { SpendCaps } from "../config.js";
 import {
   escrowFundingDayRemainingAtomic,
+  hasTaskFundingReservation,
   releaseTaskFundingReservation,
   reserveSpend,
   SpendCapError,
@@ -113,6 +114,12 @@ const balanceAbi = parseAbi(["function balanceOf(address account) view returns (
 const PAID_NOW_ACTIONS: readonly string[] = ["fund", "raise-dispute", "counter-evidence"];
 /** Steps that reserve their spend in the ledger right before their first signature. */
 const RESERVING_ACTIONS: readonly string[] = [...PAID_NOW_ACTIONS, "approve-bond"];
+const FUNDING_STEPS: readonly string[] = [
+  "v2-create-escrow",
+  "v2-create-pool",
+  "v2-approve-usdc",
+  "v2-fund",
+];
 
 const expiredFundingPending = (code = "operation_pending") =>
   new TaskOperationError(
@@ -123,37 +130,82 @@ const expiredFundingPending = (code = "operation_pending") =>
 /** Returns the recovered operation, or clears the way for fresh funding after proof of expiry. */
 async function recoverExpiredFundingAuthorization(
   options: TasksChainOptions,
-  orderId: string,
-  intent: z.infer<typeof taskV2IntentSchema>,
-  operationId: string | undefined,
+  input: {
+    orderId: string;
+    intent: z.infer<typeof taskV2IntentSchema>;
+    operationId: string | undefined;
+    idempotencyKey: string;
+  },
+  sleep: (ms: number) => Promise<void>,
 ): Promise<TaskV2OperationResponse | undefined> {
+  const { orderId, intent, operationId, idempotencyKey } = input;
   if (!isAddressEqual(intent.signer, options.account.address)) throw expiredFundingPending();
   try {
     if (operationId === undefined) {
       if (await isV2FundingAuthorizationExpiredUnused(options, intent)) return;
     } else {
-      const {
-        orderId: responseOrderId,
-        operation,
-        outcome,
-      } = taskV2AbandonSchema.parse(
-        await options.client.operationV2!(
-          operationId,
-          "abandon",
-          { step: "v2-fund", proof: "expired-authorization" },
-          { idempotencyKey: randomUUID() },
-        ),
-      );
-      if (responseOrderId === orderId) {
-        if (outcome === "abandoned") return;
+      const { client, account } = options;
+      const validate = (value: unknown) => {
+        const result = taskV2OperationResponseSchema.parse(value);
+        const op = result.operation;
         if (
-          outcome === "recovered" &&
-          operation?.id === operationId &&
-          operation.step === "v2-fund" &&
-          isAddressEqual(operation.expectedActor, options.account.address) &&
-          operation.state !== "abandoned"
+          result.orderId !== orderId ||
+          op.id !== operationId ||
+          !isAddressEqual(op.expectedActor, account.address) ||
+          !FUNDING_STEPS.includes(op.step) ||
+          (op.state === "confirmed" && op.step !== "v2-fund")
         )
-          return { orderId, operation };
+          throw expiredFundingPending();
+        return result;
+      };
+      // Replaying the original prepare key returns the hosted operation's current metadata
+      // without revalidating its expired plan.
+      const readCurrent = async () =>
+        validate(await client.prepareV2!(orderId, { action: "fund" }, { idempotencyKey }));
+      let result = await readCurrent();
+      let scannedStep: string | undefined;
+      for (let poll = 0; poll < 256; poll++) {
+        const { step, state, transactionHash } = result.operation;
+        if (state === "confirmed") return result;
+        const mode =
+          state === "submitted"
+            ? "reconcile"
+            : state === "prepared" && step !== "v2-fund" && scannedStep !== step
+              ? "recover"
+              : "abandon";
+        if (mode === "recover") scannedStep = step;
+        try {
+          const response = await client.operationV2!(
+            operationId,
+            mode,
+            mode === "abandon"
+              ? { step, proof: "expired-authorization" }
+              : { step, ...(transactionHash ? { transactionHash } : {}) },
+            { idempotencyKey: randomUUID() },
+          );
+          if (mode === "abandon") {
+            const abandonment = taskV2AbandonSchema.parse(response);
+            if (abandonment.orderId !== orderId) throw expiredFundingPending();
+            if (abandonment.outcome === "abandoned") return;
+            result = validate(abandonment);
+            if (abandonment.outcome === "recovered" && step === "v2-fund") return result;
+            if (abandonment.outcome === "scanning") await sleep(1000);
+          } else {
+            result = validate(response);
+            if (mode === "reconcile" && result.operation.state === "submitted") await sleep(1000);
+          }
+        } catch (error) {
+          if (!(error instanceof TasksClientError) || error.serverCode !== "authorization_expired")
+            throw error;
+          // A receipt can advance the journal before the server rejects the next plan.
+          result = await readCurrent();
+          if (
+            mode !== "recover" &&
+            result.operation.step === step &&
+            result.operation.state === state
+          )
+            throw error;
+        }
       }
     }
   } catch (error) {
@@ -260,7 +312,7 @@ export function createTaskV2Executor(options: TasksChainOptions) {
           action.action === "approve-bond" ? "v2-approve-usdc" : `v2-${action.action}`;
         const allowedSteps =
           action.action === "fund"
-            ? ["v2-create-escrow", "v2-create-pool", "v2-approve-usdc", "v2-fund"]
+            ? FUNDING_STEPS
             : action.action === "raise-dispute" || action.action === "counter-evidence"
               ? ["v2-approve-usdc", finalStep]
               : [finalStep];
@@ -278,24 +330,37 @@ export function createTaskV2Executor(options: TasksChainOptions) {
             ...(excludeReservationId === undefined ? {} : { excludeReservationId }),
           });
         const savedOperation = journal.operationId;
-        const savedTransaction =
-          savedOperation !== undefined &&
-          (await Promise.all(allowedSteps.map((step) => pending.get(savedOperation, step)))).some(
-            (entry) => entry !== undefined,
-          );
+        const savedSteps =
+          savedOperation === undefined
+            ? []
+            : await Promise.all(
+                allowedSteps.map(async (step) => ({
+                  step,
+                  entry: await pending.get(savedOperation, step),
+                })),
+              );
+        const savedTransaction = savedSteps.some(({ entry }) => entry !== undefined);
+        const fundingReservation = {
+          ledgerPath: input.ledgerPath,
+          wallet: input.wallet,
+          taskKey: input.id,
+          reservationId: journal.idempotencyKey,
+          now: now(),
+        };
         // A typed signature is recorded in the journal the moment it is made.
         const signedBefore = journal.signed === true;
         let started =
           savedTransaction ||
           (RESERVING_ACTIONS.includes(action.action) &&
             (signedBefore ||
-              (await reservedForTask()) !== (await reservedForTask(journal.idempotencyKey))));
+              (action.action === "fund"
+                ? await hasTaskFundingReservation(fundingReservation)
+                : (await reservedForTask()) !== (await reservedForTask(journal.idempotencyKey)))));
         // The transaction of the last step is saved and the node holds it as mined. Such a
         // rerun signs nothing and sends nothing: it reports the transaction and waits for the
         // API. Limits, approval and the funding time checks guard a new signature, so a mined
         // step is not asked about them again, and its amount stays on the day it was reserved.
-        const savedFinal =
-          savedOperation === undefined ? undefined : await pending.get(savedOperation, finalStep);
+        const savedFinal = savedSteps.find(({ step }) => step === finalStep)?.entry;
         const mined =
           savedFinal &&
           isAddressEqual(savedFinal.signer, account.address) &&
@@ -308,40 +373,45 @@ export function createTaskV2Executor(options: TasksChainOptions) {
           )?.status === "success"
             ? savedFinal
             : undefined;
-        // The local clock can tell us when to check a signed intent. Only proof from vAPI or
-        // the chain makes it safe to replace one. A saved transaction keeps its recovery path.
+        // The local clock can tell us when to check a started intent. Only proof from vAPI or
+        // the chain makes it safe to replace one. A saved funding transaction keeps its recovery path.
         let recoveredIntent: z.infer<typeof taskV2IntentSchema> | undefined;
         if (
           action.action === "fund" &&
-          !savedTransaction &&
-          (!started || signedBefore) &&
+          !savedFinal &&
           current &&
           "kind" in current &&
           current.kind === "eip712"
         ) {
           const intent = taskV2IntentSchema.parse(current);
+          const requiresProof = started || savedOperation !== undefined;
           const end = z
             .object({
-              validBefore: signedBefore ? z.union([uint, z.number().int().nonnegative()]) : uint,
+              validBefore: requiresProof ? z.union([uint, z.number().int().nonnegative()]) : uint,
             })
             .safeParse(intent.typedData.message);
           if (end.success && BigInt(end.data.validBefore) * 1000n <= BigInt(now().getTime())) {
-            const recovered = signedBefore
-              ? await recoverExpiredFundingAuthorization(options, input.id, intent, savedOperation)
+            const recovered = requiresProof
+              ? await recoverExpiredFundingAuthorization(
+                  options,
+                  {
+                    orderId: input.id,
+                    intent,
+                    operationId: savedOperation,
+                    idempotencyKey: journal.idempotencyKey,
+                  },
+                  sleep,
+                )
               : undefined;
             if (recovered) {
               recoveredIntent = intent;
               current = recovered;
             } else {
-              // Release before clearing the journal so a retry still knows the reservation ID.
-              if (signedBefore)
-                await releaseTaskFundingReservation({
-                  ledgerPath: input.ledgerPath,
-                  wallet: input.wallet,
-                  taskKey: input.id,
-                  reservationId: journal.idempotencyKey,
-                  now: now(),
-                });
+              // Retire this operation's saved steps and reservation before losing their keys.
+              if (savedOperation !== undefined)
+                for (const { step, entry } of savedSteps)
+                  if (entry) await pending.remove(savedOperation, step);
+              if (requiresProof) await releaseTaskFundingReservation(fundingReservation);
               await pending.completePreparation(input.id, verb);
               journal = { idempotencyKey: randomUUID(), inputs: action };
               await pending.putPreparation(input.id, verb, journal);

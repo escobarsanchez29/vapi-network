@@ -772,7 +772,7 @@ export async function verifyV2Target(
   };
 }
 
-/** Check the nonce at the same latest block whose timestamp proves expiry. */
+/** Check the nonce at a confirmed block whose timestamp proves expiry. */
 export async function isV2FundingAuthorizationExpiredUnused(
   options: TasksChainOptions,
   intent: z.infer<typeof taskV2IntentSchema>,
@@ -794,16 +794,20 @@ export async function isV2FundingAuthorizationExpiredUnused(
     return false;
   const rpc = options.rpcFor(domain.chainId);
   if ((await rpc.getChainId()) !== domain.chainId) return false;
-  const block = await rpc.getBlock({ blockTag: "latest" });
-  if (typeof block.number !== "bigint" || block.timestamp <= message.validBefore) return false;
+  const confirmations = options.confirmations ?? 2;
+  if (!Number.isSafeInteger(confirmations) || confirmations < 1) return false;
+  const safe = (await rpc.getBlockNumber({ cacheTime: 0 })) - BigInt(confirmations - 1);
+  if (safe < 0n) return false;
+  const block = await rpc.getBlock({ blockNumber: safe });
+  if (!block.hash || block.timestamp <= message.validBefore) return false;
   return (
     (await rpc.readContract({
       address: domain.verifyingContract,
       abi: EIP3009_AUTHORIZATION_STATE_ABI,
       functionName: "authorizationState",
       args: [message.from, message.nonce],
-      blockNumber: block.number,
-    })) === false
+      blockNumber: safe,
+    })) === false && (await rpc.getBlock({ blockNumber: safe })).hash === block.hash
   );
 }
 

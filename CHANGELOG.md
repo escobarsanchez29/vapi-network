@@ -14,7 +14,7 @@ sentence under it is the summary shown on the
 
 ### Fixed
 
-- `vapi task fund` can request a new USDC authorization after vAPI or the chain proves the earlier signed authorization expired unused. The expired reservation is released so the replacement counts once against spend caps.
+- `vapi task fund` can request a new USDC authorization after vAPI or confirmed chain state proves an earlier authorization expired unused, including when a pool was already created or the signer was interrupted. The replacement counts once against spend caps.
 
 ## 0.17.4 - 2026-12-02
 
